@@ -20,7 +20,7 @@
 
 -type noise_role()  :: initiator | responder.
 -type noise_dh()    :: dh25519 | dh448 | dhbp384 | dhbp512 | dhp384 | dhp521.
--type noise_token() :: s | e | ee | ss | es | se.
+-type noise_token() :: s | e | ee | ss | es | se | ekem | skem.
 -type noise_split_state() :: #{ rx := herrie_cipher_state:state(),
                                 tx := herrie_cipher_state:state(),
                                 hs_hash := binary(),
@@ -36,6 +36,8 @@
                   , re                :: optional_keypair()
                   , role = initiator  :: noise_role()
                   , dh = dh25519      :: noise_dh()
+                  , ktype = dh25519   :: herrie_keypair:key_type()
+                  , kem               :: undefined | herrie_kem:kem()
                   , msgs = []         :: [herrie_protocol:noise_msg()] }).
 
 -opaque state() :: #noise_hs{}.
@@ -50,21 +52,62 @@ init(Protocol, Role, Prologue, {S, E, RS, RE}) ->
                   , s = S, e = E, rs = RS, re = RE
                   , role = Role
                   , dh = herrie_protocol:dh(Protocol)
+                  , ktype = herrie_protocol:key_type(Protocol)
+                  , kem = herrie_protocol:kem(Protocol)
                   , msgs = herrie_protocol:msgs(Role, Protocol) },
-    PreMsgs = herrie_protocol:pre_msgs(Role, Protocol),
-    pre_mix(PreMsgs, HS).
+    case validate_keys(HS) of
+        ok ->
+            PreMsgs = herrie_protocol:pre_msgs(Role, Protocol),
+            pre_mix(PreMsgs, HS);
+        Err = {error, _} ->
+            Err
+    end.
+
+%% Pre-message public keys are public-only key pairs of the protocol's
+%% key type. Keys of the wrong type for the protocol, or with a public
+%% key of the wrong length, are rejected when the handshake starts.
+validate_keys(HS = #noise_hs{ ktype = KT }) ->
+    lists:foldl(
+      fun(undefined, Acc) -> Acc;
+         (KP, ok) ->
+              case herrie_keypair:key_type(KP) of
+                  KT -> check_pubkey(KP, KT);
+                  _  -> {error, {invalid_key_type, herrie_keypair:key_type(KP)}}
+              end;
+         (_, Acc = {error, _}) -> Acc
+      end, ok, [HS#noise_hs.s, HS#noise_hs.e, HS#noise_hs.rs, HS#noise_hs.re]).
+
+check_pubkey(KP, KT) ->
+    case byte_size(herrie_keypair:pubkey(KP)) =:= herrie_keypair:pklen(KT) of
+        true  -> ok;
+        false -> {error, {invalid_public_key, KT}}
+    end.
 
 pre_mix([], HS) -> {ok, HS};
 pre_mix([{out, [s]} | Msgs], HS = #noise_hs{ s = S }) when S /= undefined ->
-    pre_mix(Msgs, mix_hash(HS, herrie_keypair:pubkey(S)));
+    pre_mix(Msgs, mix_pubkey(HS, S));
 pre_mix([{out, [e]} | Msgs], HS = #noise_hs{ e = E }) when E /= undefined ->
-    pre_mix(Msgs, mix_hash(HS, herrie_keypair:pubkey(E)));
+    pre_mix(Msgs, mix_pubkey(HS, E));
 pre_mix([{in, [s]} | Msgs], HS = #noise_hs{ rs = RS }) when RS /= undefined ->
-    pre_mix(Msgs, mix_hash(HS, herrie_keypair:pubkey(RS)));
+    pre_mix(Msgs, mix_pubkey(HS, RS));
 pre_mix([{in, [e]} | Msgs], HS = #noise_hs{ re = RE }) when RE /= undefined ->
-    pre_mix(Msgs, mix_hash(HS, herrie_keypair:pubkey(RE)));
+    pre_mix(Msgs, mix_pubkey(HS, RE));
 pre_mix(_Msg, _HS) ->
     {error, invalid_noise_setup}.
+
+%% Mix a pre-message public key into the handshake hash. For a composite
+%% hybrid key the DH public key and the KEM public key are hashed as two
+%% separate operations, in DH-then-KEM order, matching the Clatter
+%% hybrid construction.
+mix_pubkey(HS, KP) ->
+    case herrie_keypair:key_type(KP) of
+        {hybrid, _DH, _KEM} ->
+            DHPub  = herrie_keypair:pubkey(herrie_keypair:dh_part(KP)),
+            KEMPub = herrie_keypair:pubkey(herrie_keypair:kem_part(KP)),
+            mix_hash(mix_hash(HS, DHPub), KEMPub);
+        _ ->
+            mix_hash(HS, herrie_keypair:pubkey(KP))
+    end.
 
 -spec finalize(HS :: state()) -> {ok, noise_split_state()} | {error, term()}.
 finalize(HS = #noise_hs{ msgs = [], ss = SS, role = Role }) when SS =/= undefined ->
@@ -131,15 +174,40 @@ read_message(HS, [Token | Tokens], Data0) ->
 
 write_token(HS = #noise_hs{ e = undefined }, e) ->
     E = new_key_pair(HS),
-    PubE = herrie_keypair:pubkey(E),
-    {ok, mix_hash(HS#noise_hs{ e = E }, PubE), PubE};
+    write_e(HS#noise_hs{ e = E }, E);
 %% Should only apply during test - TODO: secure this
 write_token(HS = #noise_hs{ e = E }, e) ->
-    PubE = herrie_keypair:pubkey(E),
-    {ok, mix_hash(HS, PubE), PubE};
+    write_e(HS, E);
 write_token(HS = #noise_hs{ s = S }, s) ->
-    {ok, HS1, Msg} = encrypt_and_hash(HS, herrie_keypair:pubkey(S)),
-    {ok, HS1, Msg};
+    write_s(HS, S);
+write_token(HS = #noise_hs{ re = RE }, ekem) ->
+    case RE of
+        undefined ->
+            {error, {bad_data, {missing_key, ekem}}};
+        _ ->
+            Kem = kem(HS),
+            KEMREPub = herrie_keypair:pubkey(herrie_keypair:kem_part(RE)),
+            {Secret, CipherText} = herrie_kem:encapsulate(Kem, KEMREPub),
+            %% Clatter hybrid `ekem': send the KEM ciphertext in clear,
+            %% MixHash the ciphertext, then MixKey the encapsulated
+            %% secret.
+            {ok, mix_key(mix_hash(HS, CipherText), Secret), CipherText}
+    end;
+write_token(HS = #noise_hs{ rs = RS }, skem) ->
+    case RS of
+        undefined ->
+            {error, {bad_data, {missing_key, skem}}};
+        _ ->
+            Kem = kem(HS),
+            KEMRSPub = herrie_keypair:pubkey(herrie_keypair:kem_part(RS)),
+            {Secret, CipherText} = herrie_kem:encapsulate(Kem, KEMRSPub),
+            %% Clatter hybrid `skem': process the ciphertext with the
+            %% encrypted-token rule (EncryptAndHash passes the
+            %% ciphertext through unchanged when there is no key yet),
+            %% then MixKeyAndHash the encapsulated secret.
+            {ok, HS1, EncCipherText} = encrypt_and_hash(HS, CipherText),
+            {ok, mix_key_and_hash(HS1, Secret), EncCipherText}
+    end;
 write_token(HS, Token) ->
     {K1, K2} = dh_token(HS, Token),
     case dh(HS, K1, K2) of
@@ -149,31 +217,91 @@ write_token(HS, Token) ->
             {error, {bad_data, {invalid_public_key, Token}}}
     end.
 
-read_token(HS = #noise_hs{ re = undefined, dh = DH }, e, Data0) ->
-    DHLen = herrie_crypto:dhpklen(DH),
-    case Data0 of
-        <<REPub:DHLen/binary, Data1/binary>> ->
-            RE = herrie_keypair:new(DH, REPub),
-            {ok, mix_hash(HS#noise_hs{ re = RE }, REPub), Data1};
+%% For a composite hybrid ephemeral key the DH public key is hashed
+%% first and the KEM public key second, and both are sent concatenated
+%% in that order, matching the Clatter wire format.
+write_e(HS, E) ->
+    case herrie_keypair:key_type(E) of
+        {hybrid, _DH, _KEM} ->
+            DHPub  = herrie_keypair:pubkey(herrie_keypair:dh_part(E)),
+            KEMPub = herrie_keypair:pubkey(herrie_keypair:kem_part(E)),
+            {ok, mix_hash(mix_hash(HS, DHPub), KEMPub), <<DHPub/binary, KEMPub/binary>>};
         _ ->
-            {error, {bad_data, {failed_to_read_token, e, DHLen}}}
+            PubE = herrie_keypair:pubkey(E),
+            {ok, mix_hash(HS, PubE), PubE}
+    end.
+
+%% For a composite hybrid static key the DH public key and the KEM
+%% public key are processed as two sequential EncryptAndHash operations
+%% (one per component, in DH-then-KEM order, with sequential cipher
+%% nonces), not as one encrypted concatenation, matching the Clatter
+%% wire format.
+write_s(HS, S) ->
+    case herrie_keypair:key_type(S) of
+        {hybrid, _DH, _KEM} ->
+            DHPub  = herrie_keypair:pubkey(herrie_keypair:dh_part(S)),
+            KEMPub = herrie_keypair:pubkey(herrie_keypair:kem_part(S)),
+            {ok, HS1, DHCipherText} = encrypt_and_hash(HS, DHPub),
+            {ok, HS2, KEMCipherText} = encrypt_and_hash(HS1, KEMPub),
+            {ok, HS2, <<DHCipherText/binary, KEMCipherText/binary>>};
+        _ ->
+            {ok, HS1, Msg} = encrypt_and_hash(HS, herrie_keypair:pubkey(S)),
+            {ok, HS1, Msg}
+    end.
+
+read_token(HS = #noise_hs{ re = undefined, ktype = KT }, e, Data0) ->
+    Len = herrie_keypair:pklen(KT),
+    case Data0 of
+        <<REPUB:Len/binary, Data1/binary>> ->
+            RE = herrie_keypair:new(KT, REPUB),
+            {ok, mix_read_pubkey(HS#noise_hs{ re = RE }, KT, REPUB), Data1};
+        _ ->
+            {error, {bad_data, {failed_to_read_token, e, Len}}}
     end;
-read_token(HS = #noise_hs{ rs = undefined, dh = DH }, s, Data0) ->
-    DHLen = case has_key(HS) of
-        true  -> herrie_crypto:dhpklen(DH) + 16;
-        false -> herrie_crypto:dhpklen(DH)
-    end,
-    case Data0 of
-        <<Temp:DHLen/binary, Data1/binary>> ->
-            case decrypt_and_hash(HS, Temp) of
-                {ok, HS1, RSPub} ->
-                    RS = herrie_keypair:new(DH, RSPub),
-                    {ok, HS1#noise_hs{ rs = RS }, Data1};
-                Err = {error, _} ->
-                    Err
-            end;
+read_token(HS = #noise_hs{ rs = undefined, ktype = KT }, s, Data0) ->
+    read_s(HS, KT, Data0);
+read_token(HS = #noise_hs{ e = E }, ekem, Data0) ->
+    case E of
+        undefined ->
+            {error, {bad_data, {missing_key, ekem}}};
         _ ->
-            {error, {bad_data, {failed_to_read_token, s, DHLen}}}
+            Kem   = kem(HS),
+            CtLen = herrie_kem:ciphertext_len(Kem),
+            case Data0 of
+                <<CipherText:CtLen/binary, Data1/binary>> ->
+                    Sec = herrie_keypair:seckey(herrie_keypair:kem_part(E)),
+                    Secret = herrie_kem:decapsulate(Kem, Sec, CipherText),
+                    %% Clatter hybrid `ekem': MixHash the ciphertext,
+                    %% then MixKey the encapsulated secret. ML-KEM uses
+                    %% implicit rejection, so a tampered ciphertext
+                    %% yields a different secret and the handshake
+                    %% fails at the next decryption.
+                    {ok, mix_key(mix_hash(HS, CipherText), Secret), Data1};
+                _ ->
+                    {error, {bad_data, {failed_to_read_token, ekem, CtLen}}}
+            end
+    end;
+read_token(HS = #noise_hs{ s = S }, skem, Data0) ->
+    case S of
+        undefined ->
+            {error, {bad_data, {missing_key, skem}}};
+        _ ->
+            Kem   = kem(HS),
+            CtLen = herrie_kem:ciphertext_len(Kem),
+            Len   = ct_read_len(HS, CtLen),
+            case Data0 of
+                <<EncCipherText:Len/binary, Data1/binary>> ->
+                    case decrypt_and_hash(HS, EncCipherText) of
+                        {ok, HS1, CipherText} ->
+                            Sec = herrie_keypair:seckey(herrie_keypair:kem_part(S)),
+                            Secret = herrie_kem:decapsulate(Kem, Sec, CipherText),
+                            {ok, mix_key_and_hash(HS1, Secret), Data1};
+                        Err = {error, _} ->
+                            Err
+                    end;
+                _ ->
+                    {error, {bad_data, {failed_to_read_token, skem, Len}}}
+            end
     end;
 read_token(HS, Token, Data) ->
     {K1, K2} = dh_token(HS, Token),
@@ -184,6 +312,67 @@ read_token(HS, Token, Data) ->
             {error, {bad_data, {invalid_public_key, Token}}}
     end.
 
+%% The DH public key and the KEM public key of a received composite
+%% public key are hashed as two separate operations, in DH-then-KEM
+%% order, matching the Clatter wire format.
+mix_read_pubkey(HS, {hybrid, DH, _KEM}, Pub) ->
+    DHLen = herrie_crypto:dhpklen(DH),
+    <<DHPub:DHLen/binary, KEMPub/binary>> = Pub,
+    mix_hash(mix_hash(HS, DHPub), KEMPub);
+mix_read_pubkey(HS, _KT, Pub) ->
+    mix_hash(HS, Pub).
+
+%% The static token processes the DH and KEM public keys of a composite
+%% static key as two sequential DecryptAndHash operations, in
+%% DH-then-KEM order, matching the Clatter wire format.
+read_s(HS = #noise_hs{ ktype = {hybrid, DH, KEM} }, _KT, Data0) ->
+    Tag   = case has_key(HS) of true -> 16; false -> 0 end,
+    DHLn  = herrie_crypto:dhpklen(DH) + Tag,
+    KEMLn = herrie_kem:public_key_len(KEM) + Tag,
+    Total = DHLn + KEMLn,
+    case Data0 of
+        <<Temp:Total/binary, Data1/binary>> ->
+            <<DHTemp:DHLn/binary, KEMTemp:KEMLn/binary>> = Temp,
+            case decrypt_and_hash(HS, DHTemp) of
+                {ok, HS1, DHPub} ->
+                    case decrypt_and_hash(HS1, KEMTemp) of
+                        {ok, HS2, KEMPub} ->
+                            RS = herrie_keypair:new(HS#noise_hs.ktype,
+                                                    <<DHPub/binary, KEMPub/binary>>),
+                            {ok, HS2#noise_hs{ rs = RS }, Data1};
+                        Err = {error, _} ->
+                            Err
+                    end;
+                Err = {error, _} ->
+                    Err
+            end;
+        _ ->
+            {error, {bad_data, {failed_to_read_token, s, Total}}}
+    end;
+read_s(HS = #noise_hs{ ktype = KT }, _KT, Data0) ->
+    Len = case has_key(HS) of
+        true  -> herrie_keypair:pklen(KT) + 16;
+        false -> herrie_keypair:pklen(KT)
+    end,
+    case Data0 of
+        <<Temp:Len/binary, Data1/binary>> ->
+            case decrypt_and_hash(HS, Temp) of
+                {ok, HS1, RSPub} ->
+                    RS = herrie_keypair:new(KT, RSPub),
+                    {ok, HS1#noise_hs{ rs = RS }, Data1};
+                Err = {error, _} ->
+                    Err
+            end;
+        _ ->
+            {error, {bad_data, {failed_to_read_token, s, Len}}}
+    end.
+
+ct_read_len(HS, CtLen) ->
+    case has_key(HS) of
+        true  -> CtLen + 16;
+        false -> CtLen
+    end.
+
 dh_token(#noise_hs{ e = E, re = RE }                  , ee) -> {E, RE};
 dh_token(#noise_hs{ e = E, rs = RS, role = initiator }, es) -> {E, RS};
 dh_token(#noise_hs{ s = S, re = RE, role = responder }, es) -> {S, RE};
@@ -192,12 +381,18 @@ dh_token(#noise_hs{ e = E, rs = RS, role = responder }, se) -> {E, RS};
 dh_token(#noise_hs{ s = S, rs = RS }                  , ss) -> {S, RS}.
 
 %% Local wrappers
-new_key_pair(#noise_hs{ dh = DH }) ->
-    herrie_keypair:new(DH).
+new_key_pair(#noise_hs{ ktype = KT }) ->
+    herrie_keypair:new(KT).
+
+kem(#noise_hs{ kem = Kem }) ->
+    Kem.
 
 dh(#noise_hs{ dh = DH }, Key1, Key2) ->
     try
-        {ok, herrie_crypto:dh(DH, Key1, Key2)}
+        %% The DH tokens operate on the DH components of the key pairs;
+        %% for classical key pairs `dh_part/1' is the identity.
+        {ok, herrie_crypto:dh(DH, herrie_keypair:dh_part(Key1),
+                              herrie_keypair:dh_part(Key2))}
     catch
         error:_ -> {error, invalid_public_key}
     end.
@@ -208,6 +403,9 @@ has_key(#noise_hs{ ss = SS }) ->
 
 mix_key(HS = #noise_hs{ ss = SS0 }, Data) ->
     HS#noise_hs{ ss = herrie_sym_state:mix_key(SS0, Data) }.
+
+mix_key_and_hash(HS = #noise_hs{ ss = SS0 }, Data) ->
+    HS#noise_hs{ ss = herrie_sym_state:mix_key_and_hash(SS0, Data) }.
 
 mix_hash(HS = #noise_hs{ ss = SS0 }, Data) ->
     HS#noise_hs{ ss = herrie_sym_state:mix_hash(SS0, Data) }.

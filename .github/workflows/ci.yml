@@ -19,4 +19,9 @@ jobs:
           rebar3-version: "3"
       - run: rebar3 eunit
       - run: rebar3 xref
-      - run: rebar3 dialyzer
+      # Dialyzer runs at full strength on the OTP 29 job: the ML-KEM
+      # API of `crypto' only exists from 28.1 and ?OTP_RELEASE is
+      # major-only, so the source-level suppressions cover everything
+      # below 29 and checking them there would be a no-op.
+      - if: ${{ fromJSON(matrix.otp) >= 29 }}
+        run: rebar3 dialyzer

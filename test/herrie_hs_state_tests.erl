@@ -112,5 +112,5 @@ finalize_does_not_return_private_key_material_test() ->
     ?assertEqual([final_state, hs_hash, rx, tx],
                  lists:sort(maps:keys(Finalized))),
     ?assertMatch({noise_hs, undefined, undefined, undefined, undefined,
-                  undefined, initiator, dh25519, []},
+                  undefined, initiator, dh25519, dh25519, undefined, []},
                  maps:get(final_state, Finalized)).

@@ -80,6 +80,49 @@ specifically want to avoid. These curves add no quantum resistance. Timing
 side-channel behaviour has not been verified; herrie relies on the OpenSSL
 implementation of the curves.
 
+Hybrid post-quantum handshakes (PQNoise)
+----------------------------------------
+
+herrie implements hybrid Post-Quantum Noise, combining the classical DH
+operations with ML-KEM encapsulation in the same handshake and symmetric
+state. This follows the hybrid construction of
+[Clatter](https://github.com/jmlepisto/clatter) (pinned release 2.3.0) and
+the KEM token model of the
+[Post Quantum Noise paper](https://www.cryptojedi.org/papers/pqnoise-20220519.pdf).
+
+The protocol names use Clatter's hybrid convention:
+
+    Noise_hybrid<pattern>_<DH>+<KEM>_<cipher>_<hash>
+
+e.g. `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_BLAKE2s`. Note that `25519`
+is the spelling the pinned Clatter 2.3.0 X25519 implementation generates in
+protocol names; herrie writes that form and accepts the `X25519` spelling
+used in Clatter's documentation as a parse-time alias. The three-algorithm
+form (`DH+EKEM+SKEM`) is reserved and rejected.
+
+The twelve interactive hybrid patterns `hybridNN`, `hybridNK`, `hybridNX`,
+`hybridKN`, `hybridKK`, `hybridKX`, `hybridXN`, `hybridXK`, `hybridXX`,
+`hybridIN`, `hybridIK` and `hybridIX` are supported, with the same KEM for
+ephemeral (`ekem`) and static (`skem`) operations. The `e` and `s` tokens
+carry the DH public key followed by the KEM public key (for `s` as two
+sequential encrypted components); `ekem` sends the KEM ciphertext in clear
+and `skem` sends it through the encrypted-token rule.
+
+ML-KEM is provided by OTP's `crypto` application when it is linked against
+OpenSSL 3.5 or newer (FIPS 203: ML-KEM-768 and ML-KEM-1024). The hybrid
+protocols are only reported as supported when the required KEM is present
+in `crypto:supports(kems)`, so herrie requires OTP 28.1 or newer for them.
+
+None of this is part of the standard Noise specification. These are
+experimental herrie protocol names behind a documented, herrie-specific
+extension; both peers must implement the same hybrid construction, and the
+wire format is subject to change until the interoperability tests against
+the pinned Clatter 2.3.0 release (see `test/herrie_clatter_vectors.erl`)
+have fully passed for all twelve patterns. In particular, the exact
+`ekem`/`skem` symmetric-state
+transitions and the `s`-token component ordering follow the pinned Clatter
+implementation, and a pure PQNoise mode without DH is not implemented.
+
 Security considerations
 -----------------------
 

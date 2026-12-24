@@ -92,7 +92,10 @@ setup_dh25519() ->
     SrvKeyPair = herrie_keypair:new(dh25519),
     CliKeyPair = herrie_keypair:new(dh25519),
 
-    #{ hs_pattern := Ps, hash := Hs, cipher := Cs } = herrie_protocol:supported(),
+    #{ hs_pattern := Ps0, hash := Hs, cipher := Cs } = herrie_protocol:supported(),
+    %% The hybrid PQNoise patterns are exercised in herrie_pqnoise_tests;
+    %% they use a different name and key layout than the classical ones.
+    Ps = [ P || P <- Ps0, not is_hybrid_pattern(P) ],
     Configurations = [ herrie_protocol:to_name(P, dh25519, C, H)
                        || P <- Ps, C <- Cs, H <- Hs ],
     %% Configurations = [ herrie_protocol:to_name(xk, dh25519, 'ChaChaPoly', blake2b) ],
@@ -114,10 +117,17 @@ setup_dh(DH) ->
     SrvKeyPair = herrie_keypair:new(DH),
     CliKeyPair = herrie_keypair:new(DH),
 
-    #{ hs_pattern := Ps, cipher := Cs } = herrie_protocol:supported(),
+    #{ hs_pattern := Ps0, cipher := Cs } = herrie_protocol:supported(),
+    Ps = [ P || P <- Ps0, not is_hybrid_pattern(P) ],
     Configurations = [ herrie_protocol:to_name(P, DH, C, H)
                        || P <- Ps, C <- Cs, H <- [sha512, blake2b] ],
     {Configurations, SrvKeyPair, CliKeyPair}.
+
+is_hybrid_pattern(P) ->
+    case atom_to_list(P) of
+        "hybrid" ++ _ -> true;
+        _             -> false
+    end.
 
 noise_test(Conf, SKP, CKP) ->
     #{econn := EConn, echo_srv := EchoSrv, res := Res} = noise_test_run(Conf, SKP, CKP),

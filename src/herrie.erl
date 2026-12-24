@@ -290,14 +290,21 @@ create_hstate(Options, Role) ->
                 herrie_protocol:from_name(X);
             _ -> NoiseProtocol0
         end,
-    DH = herrie_protocol:dh(NoiseProtocol),
+    KT = herrie_protocol:key_type(NoiseProtocol),
     S  = proplists:get_value(s, Options, undefined),
     E  = proplists:get_value(e, Options, undefined),
-    RS = remote_keypair(DH, proplists:get_value(rs, Options, undefined)),
-    RE = remote_keypair(DH, proplists:get_value(re, Options, undefined)),
-
-    herrie_hs_state:init(NoiseProtocol, Role,
-                         Prologue, {S, E, RS, RE}).
+    case remote_keypair(KT, proplists:get_value(rs, Options, undefined)) of
+        {error, _} = Err ->
+            Err;
+        RS ->
+            case remote_keypair(KT, proplists:get_value(re, Options, undefined)) of
+                {error, _} = Err ->
+                    Err;
+                RE ->
+                    herrie_hs_state:init(NoiseProtocol, Role,
+                                         Prologue, {S, E, RS, RE})
+            end
+    end.
 
 
 check_gen_tcp(TcpSock) ->
@@ -342,5 +349,8 @@ gen_tcp_rcv_msg({TcpSock, Active, Buf}, Timeout) ->
         {error, timeout}
     end.
 
-remote_keypair(_DH, undefined) -> undefined;
-remote_keypair(DH, RemotePub) when is_binary(RemotePub) -> herrie_keypair:new(DH, RemotePub).
+remote_keypair(_KT, undefined) -> undefined;
+remote_keypair(KT, RemotePub) when is_binary(RemotePub) ->
+    try herrie_keypair:new(KT, RemotePub)
+    catch error:{invalid_public_key, _} -> {error, {invalid_public_key, KT}}
+    end.

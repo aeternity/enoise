@@ -4,6 +4,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- Hybrid post-quantum Noise (PQNoise) handshakes, combining the classical DH
+  operations with ML-KEM encapsulation in the same handshake and symmetric
+  state, following the hybrid construction of Clatter 2.3.0 and the KEM token
+  model of the Post Quantum Noise paper. The twelve interactive hybrid
+  patterns `hybridNN`, `hybridNK`, `hybridNX`, `hybridKN`, `hybridKK`,
+  `hybridKX`, `hybridXN`, `hybridXK`, `hybridXX`, `hybridIN`, `hybridIK` and
+  `hybridIX` are supported with the same KEM for ephemeral and static
+  operations. Protocol names follow Clatter's hybrid convention, e.g.
+  `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_BLAKE2s`. These are experimental
+  herrie-specific protocol names, not part of the standard Noise
+  specification, and require OTP 28.1 or newer with OpenSSL 3.5 or newer.
+- `herrie_kem`, wrapping ML-KEM key generation, encapsulation and
+  decapsulation (`mlkem768`, `mlkem1024`) the way `herrie_crypto` wraps the
+  DH functions. Hybrid protocols are only available when the required KEM is
+  present in `crypto:supports(kems)`.
+- New key types in `herrie_keypair`: the KEM types `mlkem768`/`mlkem1024` and
+  the composite type `{hybrid, DH, KEM}`, whose public key is the DH public
+  key followed by the KEM public key in Clatter wire order, with accessors
+  `dh_part/1` and `kem_part/1` and a `pklen/1` length lookup covering all key
+  types.
+- The KEM tokens `ekem` and `skem` in `herrie_hs_state`, implementing the
+  exact symmetric-state transitions of the pinned Clatter 2.3.0 hybrid
+  handshake: `ekem` sends the ciphertext in clear with `MixHash`/`MixKey`,
+  `skem` processes the ciphertext with the encrypted-token rule followed by
+  `MixKeyAndHash`. ML-KEM uses implicit rejection, so a tampered ciphertext
+  fails the handshake at the next decryption step.
+- Protocol-name parsing for hybrid names in `herrie_protocol`, with the
+  `hybrid` prefix recognised before the base pattern, exact DH/KEM/cipher/
+  hash validation without atom creation, the `DH+EKEM+SKEM` form explicitly
+  rejected, and the `X25519` spelling from Clatter's documentation accepted
+  as a parse-time alias of the canonical `25519` form.
+- Clatter 2.3.0 exchange vectors (`test/herrie_clatter_vectors.erl`)
+  extracted from the pinned Clatter 2.3.0 release, replayed by
+  `herrie_clatter_vectors_tests`: the recorded initiator messages of all
+  twelve hybrid patterns are consumed by a herrie responder, and for the
+  patterns whose initiator sends no KEM tokens (`hybridNN`, `hybridKN`,
+  `hybridXN`, `hybridIN`) herrie replays the full transcript as initiator
+  with byte-identical messages and the recorded handshake hash.
+- Hybrid handshake test coverage over every supported profile: the
+  round-trip, message-size and malformed-input tests run each pattern
+  against all DH functions offered by `crypto:supports(curves)`
+  (`25519`, `448`, `BP384`, `BP512`, `P384`, `P521`) combined with both
+  ML-KEM-768 and ML-KEM-1024.
+
 ## [1.1.0]
 ### Changed
   Made '448' the default curve.

@@ -132,6 +132,10 @@ encrypt_iolist(Cipher, K, N, Ad, PlainText) ->
 -spec decrypt(Cipher ::herrie_cipher_state:noise_cipher(), Key :: binary(),
               Nonce :: non_neg_integer(), AD :: binary(),
               CipherText :: binary()) -> binary() | {error, term()}.
+%% A ciphertext shorter than the authentication tag cannot decrypt;
+%% return a structured error instead of crashing on the binary match.
+decrypt(_Cipher, _K, _N, _Ad, CipherText) when byte_size(CipherText) < ?MAC_LEN ->
+    {error, decrypt_failed};
 decrypt(Cipher, K, N, Ad, CipherText0) ->
     CTLen = byte_size(CipherText0) - ?MAC_LEN,
     <<CText:CTLen/binary, MAC:?MAC_LEN/binary>> = CipherText0,
