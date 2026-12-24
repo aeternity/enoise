@@ -1,6 +1,6 @@
 {application, herrie,
  [{description, "An Erlang implementation of the Noise protocol"},
-  {vsn, "1.1.0"},
+  {vsn, "1.2.0"},
   {registered, []},
   {applications,
    [kernel,
@@ -9,7 +9,7 @@
    ]},
   {env,[]},
   {modules, []},
-  {maintainers, ["MM Zeeman <<mmzeeman@xs4all.nl>"]},
+  {maintainers, ["MM Zeeman <<mm@z33m4n.nl>"]},
   {licenses, ["ISC"]},
   {links, [{"Github", "https://github.com/mmzeeman/herrie"}]}
  ]}.
