@@ -1,6 +1,5 @@
 %%% ------------------------------------------------------------------
-%%% @copyright 2018, Aeternity Anstalt
-%%% @copyright 2026, herrie developers
+%%% @copyright 2018, Aeternity Anstalt; 2026, herrie developers
 %%%
 %%% @doc Module encapsulating a Noise symmetric (hash) state
 %%%
