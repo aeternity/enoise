@@ -128,6 +128,7 @@ hybrid_keypair(DH, KEM) ->
     DHSec = herrie_keypair:seckey(DHKP),
     KEMSec = herrie_keypair:seckey(KEMKP),
     Sec = <<DHSec/binary, KEMSec/binary>>,
+    ?assertEqual(Sec, herrie_keypair:seckey(KP)),
     Imported = herrie_keypair:new(KT, Sec, herrie_keypair:pubkey(KP)),
     ?assertEqual(herrie_keypair:pubkey(KP), herrie_keypair:pubkey(Imported)),
     ?assertError({invalid_secret_key, KT},

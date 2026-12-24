@@ -130,10 +130,15 @@ pubkey(#kp{ pub = P, kem_pub = K }) ->
     <<P/binary, K/binary>>.
 
 %% @doc Accessor function - return the secret key of the key pair.
+%%
+%% For a composite hybrid key pair the DH secret and KEM secret are
+%% returned concatenated, in Clatter wire order.
 %% This function will throw an error if the key pair is "public only".
 -spec seckey(KeyPair :: keypair()) -> binary().
 seckey(#kp{ sec = undefined }) ->
     error(keypair_is_public_only);
+seckey(#kp{ sec = S, kem_sec = K }) when is_function(K, 0) ->
+    <<(S())/binary, (K())/binary>>;
 seckey(#kp{ sec = S }) ->
     S().
 
